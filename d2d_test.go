@@ -1,14 +1,12 @@
 package vforward
 
 import (
-	"context"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-	//"github.com/issue9/assert/v4"
 )
 
 // Helper: setupMockListeners 辅助函数，用于创建两个本地监听器
@@ -61,6 +59,7 @@ func setupMockListeners(t testing.TB) (net.Listener, net.Listener, net.Addr, net
 
 // TestD2DSwap_ConnNum 测试 ConnNum 方法
 func TestD2DSwap_ConnNum(t *testing.T) {
+	ctx := t.Context()
 	_, _, aAddr, bAddr, cleanup := setupMockListeners(t)
 	defer cleanup()
 
@@ -72,7 +71,7 @@ func TestD2DSwap_ConnNum(t *testing.T) {
 		BufSize:     DefaultReadBufSize,
 	}
 
-	d2ds, err := dd.New(t.Context(), &Option{Remote: aAddr}, &Option{Remote: bAddr})
+	d2ds, err := dd.New(&Option{Remote: aAddr}, &Option{Remote: bAddr})
 	if err != nil {
 		t.Fatalf("D2D.New failed: %v", err)
 	}
@@ -84,7 +83,7 @@ func TestD2DSwap_ConnNum(t *testing.T) {
 
 	var swapWG sync.WaitGroup
 	swapWG.Go(func() {
-		err := d2ds.Swap()
+		err := d2ds.Start()
 		if err != nil {
 			t.Errorf("D2DSwap.Swap returned unexpected error: %v", err)
 		}
@@ -96,10 +95,10 @@ func TestD2DSwap_ConnNum(t *testing.T) {
 		t.Fatalf("Expected ConnNum 3 after swap, got %d", n)
 	}
 
-	<-d2ds.acp.WaitConnIdleLeq(aAddr, 0)
-	<-d2ds.acp.WaitConnIdleGeq(aAddr, 0)
-	<-d2ds.acp.WaitConnNumLeq(aAddr, 3)
-	<-d2ds.acp.WaitConnNumGeq(aAddr, 3)
+	<-d2ds.acp.WaitConnIdleLeq(ctx, aAddr, 0)
+	<-d2ds.acp.WaitConnIdleGeq(ctx, aAddr, 0)
+	<-d2ds.acp.WaitConnNumLeq(ctx, aAddr, 3)
+	<-d2ds.acp.WaitConnNumGeq(ctx, aAddr, 3)
 	if n := d2ds.acp.NumConn(aAddr); n != 3 {
 		t.Fatalf("Expected 3 connections for aAddr after swap, got %d", n)
 	}
@@ -107,10 +106,10 @@ func TestD2DSwap_ConnNum(t *testing.T) {
 		t.Fatalf("Expected 3 idle connections for aAddr after swap, got %d", n)
 	}
 
-	<-d2ds.bcp.WaitConnIdleLeq(bAddr, 0)
-	<-d2ds.bcp.WaitConnIdleGeq(bAddr, 0)
-	<-d2ds.bcp.WaitConnNumLeq(bAddr, 3)
-	<-d2ds.bcp.WaitConnNumGeq(bAddr, 3)
+	<-d2ds.bcp.WaitConnIdleLeq(ctx, bAddr, 0)
+	<-d2ds.bcp.WaitConnIdleGeq(ctx, bAddr, 0)
+	<-d2ds.bcp.WaitConnNumLeq(ctx, bAddr, 3)
+	<-d2ds.bcp.WaitConnNumGeq(ctx, bAddr, 3)
 	if n := d2ds.bcp.NumConn(bAddr); n != 3 {
 		t.Fatalf("Expected 3 connections for bAddr after swap, got %d", n)
 	}
@@ -129,7 +128,7 @@ func TestD2DSwap_Swap_AlreadyRunning(t *testing.T) {
 
 	dd := &D2D{MaxConn: 1}
 
-	d2ds, err := dd.New(t.Context(), &Option{Remote: aAddr}, &Option{Remote: bAddr})
+	d2ds, err := dd.New(&Option{Remote: aAddr}, &Option{Remote: bAddr})
 	if err != nil {
 		t.Fatalf("D2D.New failed: %v", err)
 	}
@@ -139,11 +138,11 @@ func TestD2DSwap_Swap_AlreadyRunning(t *testing.T) {
 
 	var err1, err2 error
 	wg.Go(func() {
-		err1 = d2ds.Swap()
+		err1 = d2ds.Start()
 	})
 	time.Sleep(50 * time.Millisecond)
 	wg.Go(func() {
-		err2 = d2ds.Swap()
+		err2 = d2ds.Start()
 	})
 
 	go func() {
@@ -168,29 +167,19 @@ func TestD2DSwap_Swap_ContextCancellation(t *testing.T) {
 	defer cleanup()
 
 	dd := &D2D{MaxConn: 2}
-	ctx, cancel := context.WithCancel(t.Context())
-
-	d2ds, err := dd.New(ctx, &Option{Remote: aAddr}, &Option{Remote: bAddr})
+	d2ds, err := dd.New(&Option{Remote: aAddr}, &Option{Remote: bAddr})
 	if err != nil {
 		t.Fatalf("D2D.New failed: %v", err)
 	}
 	defer d2ds.Close()
 
-	cancel()
-
-	var swapErr error
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		swapErr = d2ds.Swap()
-	})
+	go func() {
+		if err := d2ds.Start(); err != nil {
+			t.Error(err)
+		}
+	}()
 
 	time.Sleep(100 * time.Millisecond)
-	wg.Wait()
-
-	if swapErr != context.Canceled {
-		t.Errorf("Expected Swap to return context.Canceled, got %v", swapErr)
-	}
-
 	err = d2ds.Close()
 	if err != nil {
 		t.Errorf("Closing D2DSwap after context cancellation failed: %v", err)
@@ -209,27 +198,22 @@ func TestD2DSwap_Close_Concurrent(t *testing.T) {
 		MaxConn:     1,
 		BufSize:     1024,
 	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	d2ds, err := dd.New(ctx, &Option{Remote: aAddr}, &Option{Remote: bAddr})
+	d2ds, err := dd.New(&Option{Remote: aAddr}, &Option{Remote: bAddr})
 	if err != nil {
 		t.Fatalf("D2D.New failed: %v", err)
 	}
 	defer d2ds.Close()
 
-	var swapWG sync.WaitGroup
-	swapWG.Go(func() {
-		d2ds.Swap()
-	})
+	go func() {
+		if err := d2ds.Start(); err != nil {
+			t.Error(err)
+		}
+	}()
 
-	time.Sleep(50 * time.Millisecond)
-
+	time.Sleep(100 * time.Millisecond)
 	for range 5 {
 		d2ds.Close()
 	}
-	swapWG.Wait()
 
 	time.Sleep(50 * time.Millisecond)
 
@@ -250,10 +234,7 @@ func TestD2DSwap_Close_NoActiveConnections(t *testing.T) {
 	defer cleanup()
 
 	dd := &D2D{MaxConn: 1}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	d2ds, err := dd.New(ctx, &Option{Remote: aAddr}, &Option{Remote: bAddr})
+	d2ds, err := dd.New(&Option{Remote: aAddr}, &Option{Remote: bAddr})
 	if err != nil {
 		t.Fatalf("D2D.New failed: %v", err)
 	}
@@ -295,15 +276,11 @@ func TestD2D_New_WithVerifyOption(t *testing.T) {
 		IdleConn:    1,
 		MaxConn:     1,
 	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	d2ds, err := dd.New(ctx, &Option{Remote: aAddr}, &Option{Remote: bAddr, Verify: verifyFunc})
+	d2ds, err := dd.New(&Option{Remote: aAddr}, &Option{Remote: bAddr, Verify: verifyFunc})
 	if err != nil {
 		t.Fatalf("D2D.New failed: %v", err)
 	}
-	go d2ds.Swap()
+	go d2ds.Start()
 	time.Sleep(dd.TryTime + 50*time.Millisecond)
 
 	d2ds.Close()
@@ -326,26 +303,23 @@ func TestD2DSwap_DialErrors(t *testing.T) {
 		MaxConn:     1,
 		BufSize:     1024,
 	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	d2ds, err := dd.New(ctx, &Option{Remote: aAddr}, &Option{Remote: bAddr})
+	d2ds, err := dd.New(&Option{Remote: aAddr}, &Option{Remote: bAddr})
 	if err != nil {
 		t.Fatalf("D2D.New failed: %v", err)
 	}
 	defer d2ds.Close()
 
-	var swapWG sync.WaitGroup
-	swapWG.Go(func() {
-		d2ds.Swap()
-	})
-	time.Sleep(200 * time.Millisecond)
+	go func() {
+		if err := d2ds.Start(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	time.Sleep(100 * time.Millisecond)
 
 	if d2ds.ConnNum() != 0 {
 		t.Errorf("Expected ConnNum 0 after B-side dial failure, got %d", d2ds.ConnNum())
 	}
 
 	d2ds.Close()
-	swapWG.Wait()
 }

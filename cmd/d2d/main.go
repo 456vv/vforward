@@ -1,162 +1,115 @@
 package main
 
 import (
-	"bytes"
 	"flag"
-	"fmt"
 	"log"
-	"net"
-	"time"
 
 	"github.com/456vv/vforward/v2"
+	"github.com/456vv/vforward/v2/cmd/internal/cli"
 )
 
-var fNetwork = flag.String("Network", "tcp", "网络地址类型")
+const usageExample = `  # TCP 双向桥接：A 端 1.2.3.4:5001 与 B 端 5.6.7.8:5002 互相对接
+  d2d -ARemote 1.2.3.4:5001 -BRemote 5.6.7.8:5002
+
+  # UDP + 应用层校验，每个方向最多 20 对连接
+  d2d -Network udp -ARemote 1.2.3.4:5001 -AVerify 'ping|pong' \
+      -BRemote 5.6.7.8:5002 -BVerify 'ping|pong' -MaxConn 20`
 
 var (
-	fALocal  = flag.String("ALocal", "0.0.0.0", "A端本地发起连接地址")
-	fARemote = flag.String("ARemote", "", "A端远程请求连接地址 (format \"12.13.14.15:123\")")
-	fAVerify = flag.String("AVerify", "", "A的验证字符串，桥接后的发出的第一条验证数据头。")
+	fNetwork = flag.String("Network", "tcp", "网络地址类型：tcp/tcp4/tcp6 或 udp/udp4/udp6")
+
+	fARemote = flag.String("ARemote", "", "A 端远程地址，格式 host:port（必填）")
+	fALocal  = flag.String("ALocal", "0.0.0.0", "A 端发起连接用的本地源地址，格式 IP 或 IP:port；留空交给内核选择")
+	fAVerify = flag.String("AVerify", "", `A 端应用层校验串，格式 "发送|期望"，两端需配对填写`)
+
+	fBRemote = flag.String("BRemote", "", "B 端远程地址，格式 host:port（必填）")
+	fBLocal  = flag.String("BLocal", "0.0.0.0", "B 端发起连接用的本地源地址，格式 IP 或 IP:port；留空交给内核选择")
+	fBVerify = flag.String("BVerify", "", `B 端应用层校验串，格式 "发送|期望"，两端需配对填写`)
 )
 
 var (
-	fBLocal  = flag.String("BLocal", "0.0.0.0", "B端本地发起连接地址")
-	fBRemote = flag.String("BRemote", "", "B端远程请求连接地址 (format \"22.23.24.25:234\")")
-	fBVerify = flag.String("BVerify", "", "B的验证字符串，桥接后的发出的第一条验证数据头。")
+	fTryTime     = flag.String("TryTime", "500ms", "拨号失败后的重试间隔；0 表示使用默认 200ms")
+	fTimeout     = flag.String("Timeout", "5s", "单次拨号（建立连接）超时")
+	fVerifyTime  = flag.String("VerifyTimeout", "10s", "应用层校验握手超时；0 或负数使用默认 10s")
+	fMaxConn     = flag.Int("MaxConn", 10, "每个方向的连接池上限，活跃配对最多 MaxConn 对（必须大于 0）")
+	fIdleConn    = flag.Int("IdleConn", 0, "每个方向期望维持的空闲连接数；0 时仍会保活 1 条用于快速配对")
+	fIdleTimeout = flag.String("IdleTimeout", "10s", "空闲连接超时；0 表示不超时")
+	fBufSize     = flag.Int("BufSize", 0, "交换数据缓冲区大小（字节）；0 表示使用库默认的 64KB")
 )
 
-var (
-	fTryTime     = flag.String("TryTime", "500ms", "尝试或发起连接时间，可能一方不在线，会间隔尝试连接对方。单位：ns, us, ms, s, m, h")
-	fTimeout     = flag.String("Timeout", "5s", "请求远程连接超时。单位：ns, us, ms, s, m, h")
-	fMaxConn     = flag.Int("MaxConn", 0, "限制连接最大的数量")
-	fKIdleConn   = flag.Int("IdleConn", 0, "保持一方连接数量，以备快速互相连接。")
-	fIdleTimeout = flag.String("IdleTimeout", "10s", "空闲连接超时。单位：ns, us, ms, s, m, h")
-	fBufSize     = flag.Int("BufSize", 4096, "交换数据缓冲大小。单位：字节")
-)
-
-func oa(v string) [][]byte {
-	vs := bytes.SplitN([]byte(v), []byte("|"), 2)
-	if len(vs) != 2 {
-		vs = append(vs, nil)
-	}
-	return vs
-}
-
-func verify(conn net.Conn, v string, timeout time.Duration) bool {
-	if v != "" {
-		vs := oa(v)
-		if timeout > 0 {
-			conn.SetDeadline(time.Now().Add(timeout))
-		}
-		if _, err := conn.Write(vs[0]); err != nil {
-			conn.Close()
-			return false
-		}
-
-		if vs[1] != nil {
-			p := make([]byte, len(vs[1]))
-			if n, err := conn.Read(p); err != nil || !bytes.Equal(p[:n], vs[1]) {
-				conn.Close()
-				fmt.Printf("verify error, %s != %s \n", v, p[:n])
-				return false
-			}
-		}
-	}
-	return true
-}
-
-//commandline:d2d-main.exe -ARemote 127.0.0.1:1201 -BRemote 127.0.0.1:1202 -Network udp
 func main() {
-	flag.Parse()
-	if flag.NFlag() == 0 {
-		if flag.NArg() != 0 {
-			fmt.Println(flag.Args())
-		}
-		flag.PrintDefaults()
+	if !cli.ParseFlags(usageExample) {
 		return
 	}
+	run()
+}
 
-	log.SetFlags(log.Lshortfile)
-
-	var err error
+func run() {
 	if *fARemote == "" || *fBRemote == "" {
-		log.Printf("地址未填，A端远程地址 %q, B端远程地址 %q", *fARemote, *fBRemote)
-		return
+		cli.Fatalf("d2d: 地址未填，-ARemote %q, -BRemote %q", *fARemote, *fBRemote)
 	}
+	cli.Check(cli.CheckNetwork(*fNetwork, true), "d2d: 网络类型不合法")
+	if *fMaxConn <= 0 {
+		cli.Fatalf("d2d: -MaxConn 必须大于 0（当前 %d）：它同时是每方向连接池上限和最活跃配对数", *fMaxConn)
+	}
+	if *fIdleConn < 0 {
+		cli.Fatalf("d2d: -IdleConn 不能为负数（当前 %d）", *fIdleConn)
+	}
+
+	// 远程地址与源地址都必须按 -Network 生成同一族的类型：
+	// net.Dialer 的 LocalAddr 按远端类型断言取值，类型不匹配会被静默丢弃。
+	aRemote, err := cli.ResolveAddr(*fNetwork, *fARemote)
+	cli.Check(err, "d2d: -ARemote 解析失败")
+	aLocal, err := cli.ResolveLocalAddr(*fNetwork, *fALocal)
+	cli.Check(err, "d2d: -ALocal 解析失败")
+	bRemote, err := cli.ResolveAddr(*fNetwork, *fBRemote)
+	cli.Check(err, "d2d: -BRemote 解析失败")
+	bLocal, err := cli.ResolveLocalAddr(*fNetwork, *fBLocal)
+	cli.Check(err, "d2d: -BLocal 解析失败")
+
+	verifyTimeout := cli.DurationNonNegative("VerifyTimeout", *fVerifyTime)
 
 	dd := vforward.D2D{
-		BufSize:  *fBufSize,
-		MaxConn:  *fMaxConn,
-		IdleConn: *fKIdleConn,
+		BufSize:     *fBufSize,
+		TryTime:     cli.DurationNonNegative("TryTime", *fTryTime),
+		DialTimeout: cli.DurationNonNegative("Timeout", *fTimeout),
+		MaxConn:     *fMaxConn,
+		IdleConn:    *fIdleConn,
+		IdleTimeout: cli.DurationNonNegative("IdleTimeout", *fIdleTimeout),
 	}
 
-	// 尝试或发起连接时间，可能一方不在线，会间隔尝试连接对方。
-	if dd.TryTime, err = time.ParseDuration(*fTryTime); err != nil {
-		log.Println(err)
-		return
-	}
-
-	// 发起连接超时
-	if dd.DialTimeout, err = time.ParseDuration(*fTimeout); err != nil {
-		log.Println(err)
-		return
-	}
-
-	// 空闲连接超时
-	if dd.IdleTimeout, err = time.ParseDuration(*fIdleTimeout); err != nil {
-		log.Println(err)
-		return
-	}
-
-	var (
-		addra = vforward.Option{
-			Local: &net.TCPAddr{IP: net.ParseIP(*fALocal), Port: 0},
-			Verify: func(conn net.Conn) bool {
-				return verify(conn, *fAVerify, dd.IdleTimeout)
-			},
-		}
-		addrb = vforward.Option{
-			Local: &net.TCPAddr{IP: net.ParseIP(*fBLocal), Port: 0},
-			Verify: func(conn net.Conn) bool {
-				return verify(conn, *fBVerify, dd.IdleTimeout)
-			},
-		}
+	dds, err := dd.New(
+		&vforward.Option{
+			Local:  aLocal,
+			Remote: aRemote,
+			Verify: cli.Verifier(*fAVerify, verifyTimeout),
+		},
+		&vforward.Option{
+			Local:  bLocal,
+			Remote: bRemote,
+			Verify: cli.Verifier(*fBVerify, verifyTimeout),
+		},
 	)
-	switch *fNetwork {
-	case "tcp", "tcp4", "tcp6":
-		addra.Remote, err = net.ResolveTCPAddr(*fNetwork, *fARemote)
-		if err != nil {
-			log.Println(err)
-			return
-		}
-		addrb.Remote, err = net.ResolveTCPAddr(*fNetwork, *fBRemote)
-		if err != nil {
-			log.Println(err)
-			return
-		}
-	case "udp", "udp4", "udp6":
-		addra.Remote, err = net.ResolveUDPAddr(*fNetwork, *fARemote)
-		if err != nil {
-			log.Println(err)
-			return
-		}
-		addrb.Remote, err = net.ResolveUDPAddr(*fNetwork, *fBRemote)
-		if err != nil {
-			log.Println(err)
-			return
-		}
-	default:
-		log.Printf("网络地址类型  %q 是未知的，日前仅支持：tcp/tcp4/tcp6 或 upd/udp4/udp6", *fNetwork)
-		return
-	}
+	cli.Check(err, "d2d: 创建失败")
+	defer func() { _ = dds.Close() }()
 
-	dds, err := dd.New(nil, &addra, &addrb)
-	if err != nil {
-		log.Println(err)
-		return
+	// dd 是按值传给 New 的，日志里的生效值需要自己折算。
+	bufSize := dd.BufSize
+	if bufSize <= 0 {
+		bufSize = vforward.DefaultReadBufSize
 	}
-	defer dds.Close()
-	if err = dds.Swap(); err != nil {
-		log.Printf("错误：%s\n", err)
+	idleConn := dd.IdleConn
+	if dd.MaxConn > 0 && idleConn > dd.MaxConn {
+		idleConn = dd.MaxConn // 库内部会把 IdleConn 夹到 MaxConn 以内，日志对齐真实值
 	}
+	log.Printf("d2d 已启动：%s %s -> %s | %s -> %s，MaxConn=%d IdleConn=%d IdleTimeout=%s BufSize=%d",
+		*fNetwork,
+		cli.AddrString(aLocal), cli.AddrString(aRemote),
+		cli.AddrString(bLocal), cli.AddrString(bRemote),
+		dd.MaxConn, idleConn, dd.IdleTimeout, bufSize)
+
+	if err := cli.Run(dds.StartContext); err != nil {
+		cli.Fatalf("d2d: 异常退出：%v", err)
+	}
+	log.Println("d2d 已退出")
 }
