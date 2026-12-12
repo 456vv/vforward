@@ -1,7 +1,6 @@
 package vforward
 
 import (
-	"context"
 	"io"
 	"net"
 	"sync"
@@ -80,7 +79,7 @@ func TestL2D_New(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			swap, err := tt.ld.New(context.Background(), tt.a, tt.b)
+			swap, err := tt.ld.New(tt.a, tt.b)
 			if tt.wantErr {
 				as.Error(err)
 				return
@@ -101,10 +100,10 @@ func TestL2DSwap_Swap_TCP(t *testing.T) {
 	aOpt := &Option{Local: localAddr}
 	bOpt := &Option{Remote: remoteAddr}
 
-	swap, err := ld.New(context.Background(), aOpt, bOpt)
+	swap, err := ld.New(aOpt, bOpt)
 	as.NotError(err)
 
-	go swap.Swap()
+	go swap.Start()
 	defer swap.Close()
 	time.Sleep(time.Millisecond * 500)
 
@@ -132,10 +131,10 @@ func TestL2DSwap_Swap_UDP(t *testing.T) {
 	aOpt := &Option{Local: localAddr}
 	bOpt := &Option{Remote: remoteAddr}
 
-	swap, err := ld.New(context.Background(), aOpt, bOpt)
+	swap, err := ld.New(aOpt, bOpt)
 	as.NotError(err)
 
-	go swap.Swap()
+	go swap.Start()
 	time.Sleep(time.Millisecond * 500)
 	t.Cleanup(func() { swap.Close() })
 
@@ -159,17 +158,17 @@ func TestL2DSwap_Close_And_Reopen(t *testing.T) {
 	ld := L2D{}
 	a := &Option{Local: getTestAddr("tcp")}
 	b := &Option{Remote: getTestAddr("tcp")}
-	swap, err := ld.New(context.Background(), a, b)
+	swap, err := ld.New(a, b)
 	as.NotError(err)
 
-	go swap.Swap()
+	go swap.Start()
 	time.Sleep(time.Millisecond * 500)
 	defer swap.Close()
 
-	swap2, err := ld.New(context.Background(), a, b)
+	swap2, err := ld.New(a, b)
 	as.NotError(err)
 	go func() {
-		err := swap2.Swap()
+		err := swap2.Start()
 		as.NotError(err)
 	}()
 	time.Sleep(time.Millisecond * 500)
@@ -179,16 +178,16 @@ func TestL2DSwap_Close_And_Reopen(t *testing.T) {
 func TestVerifyFunc(t *testing.T) {
 	as := assert.New(t, true)
 	ld := L2D{}
-	called := false
+	var called atomic.Bool
 	verify := func(c net.Conn) bool {
-		called = true
+		called.Store(true)
 		return false // reject
 	}
 	aOpt := &Option{Local: getTestAddr("tcp"), Verify: verify}
 	bOpt := &Option{Remote: getTestAddr("tcp")}
 
-	swap, _ := ld.New(context.Background(), aOpt, bOpt)
-	go swap.Swap()
+	swap, _ := ld.New(aOpt, bOpt)
+	go swap.Start()
 	time.Sleep(time.Millisecond * 500)
 	defer swap.Close()
 
@@ -196,7 +195,7 @@ func TestVerifyFunc(t *testing.T) {
 	_, err := net.DialTimeout("tcp", aOpt.Local.String(), 500*time.Millisecond)
 	as.NotError(err)
 	time.Sleep(time.Millisecond * 500)
-	as.True(called)
+	as.True(called.Load())
 }
 
 func TestMaxConnAndKeepAvailable(t *testing.T) {
@@ -206,8 +205,8 @@ func TestMaxConnAndKeepAvailable(t *testing.T) {
 	remote := getTestAddr("tcp")
 	startEchoServer(t, remote)
 
-	swap, _ := ld.New(context.Background(), &Option{Local: local}, &Option{Remote: remote})
-	go swap.Swap()
+	swap, _ := ld.New(&Option{Local: local}, &Option{Remote: remote})
+	go swap.Start()
 	time.Sleep(time.Millisecond * 500)
 	defer swap.Close()
 
@@ -243,12 +242,12 @@ func TestConcurrentSwapsAndCrossCalls(t *testing.T) {
 			remote := getTestAddr("tcp")
 			startEchoServer(t, remote) // per-worker echo
 
-			swap, err := ld.New(context.Background(), &Option{Local: local}, &Option{Remote: remote})
+			swap, err := ld.New(&Option{Local: local}, &Option{Remote: remote})
 			if err != nil {
 				return
 			}
 
-			go swap.Swap()
+			go swap.Start()
 			time.Sleep(time.Millisecond * 500)
 			defer swap.Close()
 

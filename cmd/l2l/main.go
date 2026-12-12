@@ -1,132 +1,79 @@
 package main
 
 import (
-	"bytes"
 	"flag"
-	"fmt"
 	"log"
-	"net"
-	"time"
 
 	"github.com/456vv/vforward/v2"
+	"github.com/456vv/vforward/v2/cmd/internal/cli"
+)
+
+const usageExample = `  # 把 12.13.14.15:123 与 22.23.24.25:234 两端的客户端两两对接
+  l2l -ALocal 12.13.14.15:123 -BLocal 22.23.24.25:234 -AVerify 'ping|pong'`
+
+var (
+	fNetwork = flag.String("Network", "tcp", "网络地址类型，仅支持：tcp/tcp4/tcp6")
+
+	fALocal  = flag.String("ALocal", "", "A 端本地监听地址，格式 host:port（必填）")
+	fAVerify = flag.String("AVerify", "", `A 的验证字符串，桥接后客户端发来的验证数据头，格式 "发送|期望"`)
+	fBLocal  = flag.String("BLocal", "", "B 端本地监听地址，格式 host:port（必填）")
+	fBVerify = flag.String("BVerify", "", `B 的验证字符串，桥接后客户端发来的验证数据头，格式 "发送|期望"`)
 )
 
 var (
-	fNetwork = flag.String("Network", "tcp", "网络地址类型")
-	fALocal  = flag.String("ALocal", "", "A本地监听网卡IP地址 (format \"12.13.14.15:123\")")
-	fAVerify = flag.String("AVerify", "", "A的验证字符串，桥接后客户端发来的验证数据头。")
-	fBLocal  = flag.String("BLocal", "", "B本地监听网卡IP地址 (format \"22.23.24.25:234\")")
-	fBVerify = flag.String("BVerify", "", "B的验证字符串，桥接后客户端发来的验证数据头。")
+	fMaxConn     = flag.Int("MaxConn", 0, "单侧连接数量上限（活跃配对 + 该侧空闲 + 该侧在途 Accept）；A、B 两侧各自独立计数，0 表示不限")
+	fIdleConn    = flag.Int("IdleConn", 0, "连接池预热的空闲连接数；0 表示不预热")
+	fIdleTimeout = flag.String("IdleTimeout", "10s", "空闲连接超时；0 表示不超时")
+	fVerifyTime  = flag.String("VerifyTimeout", "10s", "应用层校验握手超时；0 或负数使用默认 10s")
+	fBufSize     = flag.Int("BufSize", 0, "交换数据缓冲区大小（字节）；0 表示使用库默认的 64KB")
 )
 
-var (
-	fMaxConn     = flag.Int("MaxConn", 0, "限制连接最大的数量")
-	fIdleConn    = flag.Int("IdleConn", 0, "保持一方连接数量，以备快速互相连接。")
-	fIdleTimeout = flag.String("IdleTimeout", "10s", "空闲连接超时。单位：ns, us, ms, s, m, h")
-	fBufSize     = flag.Int("BufSize", 4096, "交换数据缓冲大小。单位：字节")
-)
-
-func oa(v string) [][]byte {
-	vs := bytes.SplitN([]byte(v), []byte("|"), 2)
-	if len(vs) != 2 {
-		vs = append(vs, nil)
-	}
-	return vs
-}
-
-func verify(conn net.Conn, v string, timeout time.Duration) bool {
-	if v != "" {
-		vs := oa(v)
-		if timeout > 0 {
-			conn.SetDeadline(time.Now().Add(timeout))
-		}
-		if _, err := conn.Write(vs[0]); err != nil {
-			conn.Close()
-			return false
-		}
-
-		if vs[1] != nil {
-			p := make([]byte, len(vs[1]))
-			if n, err := conn.Read(p); err != nil || !bytes.Equal(p[:n], vs[1]) {
-				conn.Close()
-				fmt.Printf("verify error, %s != %s \n", v, p[:n])
-				return false
-			}
-		}
-	}
-	return true
-}
-
-//commandline:l2l-main.exe -ALocal 127.0.0.1:1201 -BLocal 127.0.0.1:1202 -Network tcp
 func main() {
-	flag.Parse()
-	if flag.NFlag() == 0 {
-		if flag.NArg() != 0 {
-			fmt.Println(flag.Args())
-		}
-		flag.PrintDefaults()
+	if !cli.ParseFlags(usageExample) {
 		return
 	}
+	run()
+}
 
-	log.SetFlags(log.Lshortfile)
-
-	var err error
+func run() {
 	if *fALocal == "" || *fBLocal == "" {
-		log.Printf("地址未填，A监听地址 %q, B监听地址 %q", *fALocal, *fBLocal)
-		return
+		cli.Fatalf("l2l: 地址未填，-ALocal %q, -BLocal %q", *fALocal, *fBLocal)
 	}
-	switch *fNetwork {
-	case "tcp", "tcp4", "tcp6":
-	default:
-		log.Printf("网络地址类型  %q 是未知的，日前仅支持：tcp/tcp4/tcp6", *fNetwork)
-		return
+	cli.Check(cli.CheckNetwork(*fNetwork, false), "l2l: 网络类型不合法")
+	if *fMaxConn < 0 {
+		cli.Fatalf("l2l: -MaxConn 不能为负数（当前 %d）；0 表示不限", *fMaxConn)
 	}
-
-	addr1, err := net.ResolveTCPAddr(*fNetwork, *fALocal)
-	if err != nil {
-		log.Println(err)
-		return
-	}
-	addr2, err := net.ResolveTCPAddr(*fNetwork, *fBLocal)
-	if err != nil {
-		log.Println(err)
-		return
+	if *fIdleConn < 0 {
+		cli.Fatalf("l2l: -IdleConn 不能为负数（当前 %d）", *fIdleConn)
 	}
 
-	ll := &vforward.L2L{
-		BufSize:  *fBufSize,
-		MaxConn:  *fMaxConn,
-		IdleConn: *fIdleConn,
-	}
-	// 空闲连接超时
-	if ll.IdleTimeout, err = time.ParseDuration(*fIdleTimeout); err != nil {
-		log.Println(err)
-		return
+	aAddr, err := cli.ResolveAddr(*fNetwork, *fALocal)
+	cli.Check(err, "l2l: -ALocal 解析失败")
+	bAddr, err := cli.ResolveAddr(*fNetwork, *fBLocal)
+	cli.Check(err, "l2l: -BLocal 解析失败")
+
+	verifyTimeout := cli.DurationNonNegative("VerifyTimeout", *fVerifyTime)
+
+	ll := vforward.L2L{
+		BufSize:     *fBufSize,
+		MaxConn:     *fMaxConn,
+		IdleConn:    *fIdleConn,
+		IdleTimeout: cli.DurationNonNegative("IdleTimeout", *fIdleTimeout),
 	}
 
-	var (
-		addra = vforward.Option{
-			Local: addr1,
-			Verify: func(conn net.Conn) bool {
-				return verify(conn, *fAVerify, ll.IdleTimeout)
-			},
-		}
-		addrb = vforward.Option{
-			Local: addr2,
-			Verify: func(conn net.Conn) bool {
-				return verify(conn, *fBVerify, ll.IdleTimeout)
-			},
-		}
+	lls, err := ll.New(
+		&vforward.Option{Local: aAddr, Verify: cli.Verifier(*fAVerify, verifyTimeout)},
+		&vforward.Option{Local: bAddr, Verify: cli.Verifier(*fBVerify, verifyTimeout)},
 	)
+	cli.Check(err, "l2l: 创建失败")
+	defer func() { _ = lls.Close() }()
 
-	lls, err := ll.New(nil, &addra, &addrb)
-	if err != nil {
-		log.Println(err)
-		return
-	}
+	log.Printf("l2l 已启动：%s 监听 %s <-> %s，MaxConn=%d IdleConn=%d IdleTimeout=%s",
+		*fNetwork, cli.AddrString(aAddr), cli.AddrString(bAddr),
+		ll.MaxConn, ll.IdleConn, ll.IdleTimeout)
 
-	defer lls.Close()
-	if err = lls.Swap(); err != nil {
-		log.Printf("错误：%s\n", err)
+	if err := cli.Run(lls.StartContext); err != nil {
+		cli.Fatalf("l2l: 异常退出：%v", err)
 	}
+	log.Println("l2l 已退出")
 }
